@@ -42,7 +42,13 @@ type EmailSender =
     }
   | { provider: 'resend'; apiKey: string; fromEmail: string }
   | { provider: 'gmail_oauth2'; accessToken: string; fromEmail?: string }
-  | { provider: 'smtp'; transporter: Transporter; fromEmail: string };
+  | {
+      provider: 'gmail_app_password' | 'smtp';
+      transporter: Transporter;
+      fromEmail: string;
+    };
+
+type EmailSenderProvider = EmailSender['provider'];
 
 interface EmailTemplateParams {
   to_email: string;
@@ -100,6 +106,13 @@ class TwilioDeliveryError extends Error {
   }
 }
 
+interface EmailJsConfiguration {
+  serviceId: string;
+  templateId: string;
+  publicKey: string;
+  privateKey: string;
+}
+
 interface TwilioConfig {
   accountSid: string;
   authToken: string;
@@ -136,11 +149,14 @@ function isGmailAuthExpiredError(error: unknown): boolean {
   );
 }
 
-function handleEmailDeliveryError(error: unknown): string {
+function handleEmailDeliveryError(
+  error: unknown,
+  selectedProvider?: EmailSenderProvider
+): string {
   const details = getMailErrorDetails(error);
   if (process.env.NODE_ENV !== 'test') {
     console.warn(
-      `[FreshKeep Email] Delivery warning (${details.provider || 'smtp'}: ${details.code || 'UNKNOWN'}, status=${details.statusCode ?? 'none'})`
+      `[FreshKeep Email] Delivery failed (${selectedProvider || details.provider || 'smtp'}: ${details.code || 'UNKNOWN'}, status=${details.statusCode ?? 'none'})`
     );
   }
   const diagnostic = [
@@ -171,6 +187,9 @@ function handleEmailDeliveryError(error: unknown): string {
   if (details.provider === 'emailjs') {
     if (details.code === 'EMAILJS_AUTH') {
       return withDiagnostic('EmailJS rejected its credentials. Check the EmailJS service, template, public key, and private key settings.');
+    }
+    if (details.code === 'EMAILJS_TEMPLATE') {
+      return withDiagnostic('EmailJS rejected the template configuration or parameters. Check the service ID, template ID, and required template parameters.');
     }
     if (details.code === 'EMAILJS_TIMEOUT' || details.code === 'EMAILJS_NETWORK') {
       return withDiagnostic('Could not complete the HTTPS request to EmailJS. Check service network access and retry.');
@@ -215,6 +234,11 @@ function handleEmailDeliveryError(error: unknown): string {
       details.code || ''
     )
   ) {
+    if (selectedProvider === 'gmail_app_password') {
+      return withDiagnostic(
+        'Could not connect to Gmail SMTP. Check the Gmail App Password configuration and service network access.'
+      );
+    }
     return withDiagnostic(
       'Could not connect to the email server. Check SMTP_HOST, SMTP_PORT, SMTP_SECURE, and the service network access.'
     );
@@ -227,6 +251,15 @@ function handleEmailDeliveryError(error: unknown): string {
   return withDiagnostic(
     'Email delivery failed. Check the email provider settings and the safe error code in the server logs.'
   );
+}
+
+function logEmailProviderSelection(
+  provider: EmailSenderProvider | 'unconfigured',
+  reason: string
+): void {
+  if (process.env.NODE_ENV !== 'test') {
+    console.info(`[FreshKeep Email] Provider selected: ${provider}; reason: ${reason}.`);
+  }
 }
 
 async function sendWithEmailJs(
@@ -261,6 +294,8 @@ async function sendWithEmailJs(
     const code =
       response.status === 401 || response.status === 403
         ? 'EMAILJS_AUTH'
+        : response.status === 400 || response.status === 404 || response.status === 422
+          ? 'EMAILJS_TEMPLATE'
         : response.status === 429
           ? 'EMAILJS_RATE_LIMIT'
           : response.status >= 500
@@ -439,12 +474,14 @@ async function sendEmail(
     await sendWithGmailOAuth(sender, to, subject, html);
     return;
   }
-  await sender.transporter.sendMail({
-    from: `"FreshKeep Business Alerts" <${sender.fromEmail}>`,
-    to,
-    subject,
-    html
-  });
+  if (sender.provider === 'gmail_app_password' || sender.provider === 'smtp') {
+    await sender.transporter.sendMail({
+      from: `"FreshKeep Business Alerts" <${sender.fromEmail}>`,
+      to,
+      subject,
+      html
+    });
+  }
 }
 
 export async function testGmailSmtpConfiguration(): Promise<{
@@ -487,6 +524,7 @@ export async function testGmailSmtpConfiguration(): Promise<{
   } catch (error) {
     const details = getMailErrorDetails(error);
     console.warn('[FreshTrack Email] Gmail SMTP verification failed:', {
+      provider: 'gmail_app_password',
       code: details.code || 'UNKNOWN',
       responseCode: details.responseCode
     });
@@ -495,7 +533,7 @@ export async function testGmailSmtpConfiguration(): Promise<{
       verified: false,
       provider: 'gmail_app_password',
       senderEmailMasked: maskEmail(gmailSender),
-      error: handleEmailDeliveryError(error)
+      error: handleEmailDeliveryError(error, 'gmail_app_password')
     };
   }
 }
@@ -726,6 +764,40 @@ function isPlaceholderSecret(value?: string): boolean {
   return false;
 }
 
+function isConfiguredEmailJsSetting(value?: string): value is string {
+  return Boolean(value && !isPlaceholderSecret(value));
+}
+
+function readEmailJsConfiguration(): {
+  config: EmailJsConfiguration | null;
+  missingSettings: string[];
+} {
+  const serviceId = process.env.EMAILJS_SERVICE_ID?.trim();
+  const templateId = process.env.EMAILJS_TEMPLATE_ID?.trim();
+  const publicKey = process.env.EMAILJS_PUBLIC_KEY?.trim();
+  const privateKey = process.env.EMAILJS_PRIVATE_KEY?.trim();
+  const missingSettings = [
+    !isConfiguredEmailJsSetting(serviceId) ? 'EMAILJS_SERVICE_ID' : null,
+    !isConfiguredEmailJsSetting(templateId) ? 'EMAILJS_TEMPLATE_ID' : null,
+    !isConfiguredEmailJsSetting(publicKey) ? 'EMAILJS_PUBLIC_KEY' : null,
+    !isConfiguredEmailJsSetting(privateKey) ? 'EMAILJS_PRIVATE_KEY' : null
+  ].filter((key): key is string => key !== null);
+
+  if (
+    !isConfiguredEmailJsSetting(serviceId) ||
+    !isConfiguredEmailJsSetting(templateId) ||
+    !isConfiguredEmailJsSetting(publicKey) ||
+    !isConfiguredEmailJsSetting(privateKey)
+  ) {
+    return { config: null, missingSettings };
+  }
+
+  return {
+    config: { serviceId, templateId, publicKey, privateKey },
+    missingSettings
+  };
+}
+
 function isPlaceholderSmtpUser(value?: string): boolean {
   if (!value) return true;
   if (isPlaceholderSecret(value)) return true;
@@ -743,10 +815,7 @@ function normalizeClientGmailAuth(
 }
 
 export function getEmailSystemStatus(clientGmailAuth?: ClientGmailAuth | null): EmailSystemStatus {
-  const emailJsServiceId = process.env.EMAILJS_SERVICE_ID?.trim();
-  const emailJsTemplateId = process.env.EMAILJS_TEMPLATE_ID?.trim();
-  const emailJsPublicKey = process.env.EMAILJS_PUBLIC_KEY?.trim();
-  const emailJsPrivateKey = process.env.EMAILJS_PRIVATE_KEY?.trim();
+  const { config: emailJsConfig } = readEmailJsConfiguration();
   const resendApiKey = process.env.RESEND_API_KEY?.trim();
   const resendFromEmail = process.env.RESEND_FROM_EMAIL?.trim();
   const gmailSender = process.env.GMAIL_SENDER_EMAIL?.trim();
@@ -755,6 +824,14 @@ export function getEmailSystemStatus(clientGmailAuth?: ClientGmailAuth | null): 
   const smtpUser = process.env.SMTP_USER?.trim();
   const smtpPass = process.env.SMTP_PASS?.trim();
   const normalizedGmail = normalizeClientGmailAuth(clientGmailAuth);
+
+  if (emailJsConfig) {
+    return {
+      configured: true,
+      provider: 'emailjs',
+      senderEmailMasked: null
+    };
+  }
 
   if (
     gmailSender &&
@@ -766,23 +843,6 @@ export function getEmailSystemStatus(clientGmailAuth?: ClientGmailAuth | null): 
       configured: true,
       provider: 'gmail_app_password',
       senderEmailMasked: maskEmail(gmailSender)
-    };
-  }
-
-  if (
-    emailJsServiceId &&
-    emailJsTemplateId &&
-    emailJsPublicKey &&
-    emailJsPrivateKey &&
-    !isPlaceholderSecret(emailJsServiceId) &&
-    !isPlaceholderSecret(emailJsTemplateId) &&
-    !isPlaceholderSecret(emailJsPublicKey) &&
-    !isPlaceholderSecret(emailJsPrivateKey)
-  ) {
-    return {
-      configured: true,
-      provider: 'emailjs',
-      senderEmailMasked: null
     };
   }
 
@@ -833,10 +893,11 @@ export function getEmailSystemStatus(clientGmailAuth?: ClientGmailAuth | null): 
 }
 
 function createEmailSender(clientGmailAuth?: ClientGmailAuth | null): EmailSender | null {
-  const emailJsServiceId = process.env.EMAILJS_SERVICE_ID?.trim();
-  const emailJsTemplateId = process.env.EMAILJS_TEMPLATE_ID?.trim();
-  const emailJsPublicKey = process.env.EMAILJS_PUBLIC_KEY?.trim();
-  const emailJsPrivateKey = process.env.EMAILJS_PRIVATE_KEY?.trim();
+  const { config: emailJsConfig, missingSettings } = readEmailJsConfiguration();
+  const emailJsUnavailableReason =
+    missingSettings.length > 0
+      ? `EmailJS settings missing or placeholder: ${missingSettings.join(', ')}`
+      : 'EmailJS is unavailable';
   const resendApiKey = process.env.RESEND_API_KEY?.trim();
   const resendFromEmail = process.env.RESEND_FROM_EMAIL?.trim();
   const gmailSender = process.env.GMAIL_SENDER_EMAIL?.trim();
@@ -848,14 +909,26 @@ function createEmailSender(clientGmailAuth?: ClientGmailAuth | null): EmailSende
   const smtpPass = process.env.SMTP_PASS?.trim();
   const normalizedGmail = normalizeClientGmailAuth(clientGmailAuth);
 
+  if (emailJsConfig) {
+    logEmailProviderSelection('emailjs', 'all four required server-side settings are configured');
+    return {
+      provider: 'emailjs',
+      ...emailJsConfig
+    };
+  }
+
   if (
     gmailSender &&
     gmailAppPassword &&
     !isPlaceholderEmail(gmailSender) &&
     !isPlaceholderSecret(gmailAppPassword)
   ) {
+    logEmailProviderSelection(
+      'gmail_app_password',
+      `${emailJsUnavailableReason}; Gmail App Password is configured`
+    );
     return {
-      provider: 'smtp',
+      provider: 'gmail_app_password',
       fromEmail: gmailSender,
       transporter: nodemailer.createTransport({
         service: 'gmail',
@@ -868,30 +941,12 @@ function createEmailSender(clientGmailAuth?: ClientGmailAuth | null): EmailSende
   }
 
   if (
-    emailJsServiceId &&
-    emailJsTemplateId &&
-    emailJsPublicKey &&
-    emailJsPrivateKey &&
-    !isPlaceholderSecret(emailJsServiceId) &&
-    !isPlaceholderSecret(emailJsTemplateId) &&
-    !isPlaceholderSecret(emailJsPublicKey) &&
-    !isPlaceholderSecret(emailJsPrivateKey)
-  ) {
-    return {
-      provider: 'emailjs',
-      serviceId: emailJsServiceId,
-      templateId: emailJsTemplateId,
-      publicKey: emailJsPublicKey,
-      privateKey: emailJsPrivateKey
-    };
-  }
-
-  if (
     resendApiKey &&
     resendFromEmail &&
     !isPlaceholderSecret(resendApiKey) &&
     !isPlaceholderEmail(resendFromEmail)
   ) {
+    logEmailProviderSelection('resend', `${emailJsUnavailableReason}; Resend is configured`);
     return {
       provider: 'resend',
       apiKey: resendApiKey,
@@ -900,6 +955,10 @@ function createEmailSender(clientGmailAuth?: ClientGmailAuth | null): EmailSende
   }
 
   if (normalizedGmail) {
+    logEmailProviderSelection(
+      'gmail_oauth2',
+      `${emailJsUnavailableReason}; connected Gmail OAuth is available for this request`
+    );
     return {
       provider: 'gmail_oauth2',
       accessToken: normalizedGmail.accessToken,
@@ -915,6 +974,7 @@ function createEmailSender(clientGmailAuth?: ClientGmailAuth | null): EmailSende
     !isPlaceholderSmtpUser(smtpUser) &&
     !isPlaceholderSecret(smtpPass)
   ) {
+    logEmailProviderSelection('smtp', `${emailJsUnavailableReason}; generic SMTP is configured`);
     return {
       provider: 'smtp',
       fromEmail: smtpUser,
@@ -930,6 +990,10 @@ function createEmailSender(clientGmailAuth?: ClientGmailAuth | null): EmailSende
     };
   }
 
+  logEmailProviderSelection(
+    'unconfigured',
+    `${emailJsUnavailableReason}; no complete fallback provider is configured`
+  );
   return null;
 }
 
@@ -1200,10 +1264,10 @@ export async function sendWelcomeEmail(
     await sendEmail(transportInfo, recipient, subject, html, templateParams);
     return { sent: true };
   } catch (error) {
-    console.warn('[FreshTrack Email] Welcome email delivery failed:', {
-      code: getMailErrorDetails(error).code || 'UNKNOWN'
-    });
-    return { sent: false, error: handleEmailDeliveryError(error) };
+    return {
+      sent: false,
+      error: handleEmailDeliveryError(error, transportInfo.provider)
+    };
   }
 }
 
@@ -1432,7 +1496,7 @@ export async function runHouseholdNotificationsAndEmails(
         if (isGmailAuthExpiredError(err)) {
           gmailAuthExpired = true;
         }
-        errorMessage = handleEmailDeliveryError(err);
+        errorMessage = handleEmailDeliveryError(err, transportInfo.provider);
         try {
           await ServerDB.releaseEmailDedupKeys(pendingItems.map(item => item.dedupId));
         } catch (releaseError) {
@@ -1457,6 +1521,7 @@ export async function runHouseholdNotificationsAndEmails(
       subject,
       itemCount: pendingItems.length,
       preview,
+      provider: transportInfo?.provider ?? 'unconfigured',
       status,
       errorMessage,
       sentAt: new Date().toISOString()
@@ -1711,7 +1776,7 @@ export async function sendTestEmailToHouseholdMembers(
         if (isGmailAuthExpiredError(err)) {
           gmailAuthExpired = true;
         }
-        errorMessage = handleEmailDeliveryError(err);
+        errorMessage = handleEmailDeliveryError(err, transportInfo.provider);
       }
     } else {
       status = 'queued_no_smtp';
@@ -1727,6 +1792,7 @@ export async function sendTestEmailToHouseholdMembers(
       subject,
       itemCount: activeBatches.length,
       preview: `Test alert verified for ${target.email} (${activeBatches.length} active pantry items)`,
+      provider: transportInfo?.provider ?? 'unconfigured',
       status,
       errorMessage,
       sentAt: new Date().toISOString()

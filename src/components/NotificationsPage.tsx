@@ -716,6 +716,7 @@ export const NotificationsPage: React.FC<NotificationsPageProps> = ({
                     <div className="font-semibold text-slate-800 truncate">{log.subject}</div>
                     <div className="text-[11px] text-slate-500 truncate">
                       To {log.recipientName} ({log.recipientEmail}) · {log.itemCount} batch(es) ·{' '}
+                      {log.provider ? `${log.provider.replace(/_/g, ' ')} · ` : ''}
                       {new Date(log.sentAt).toLocaleString()}
                     </div>
                     {log.errorMessage && (
@@ -732,7 +733,7 @@ export const NotificationsPage: React.FC<NotificationsPageProps> = ({
                     }`}
                   >
                     {log.status === 'sent'
-                      ? 'Delivered'
+                      ? 'Accepted'
                       : log.status === 'failed'
                       ? 'Failed'
                       : 'Logged'}

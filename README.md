@@ -36,7 +36,7 @@ EMAILJS_PRIVATE_KEY=your_emailjs_private_key
 
 In the EmailJS template, use `{{to_email}}` as the recipient and include `{{item_name}}`, `{{expiry_date}}`, `{{subject}}`, and `{{message}}` in the email content. FreshKeep supplies the recipient-specific grocery names, expiry dates, alert details, and test message through these template parameters.
 
-Add all four EmailJS values to the backend's Render environment. EmailJS is selected when all four settings are present; Resend remains available as a fallback, followed by Gmail and generic SMTP.
+Add all four EmailJS values to the backend's Render environment. EmailJS is selected whenever all four settings are present, ahead of Gmail App Password SMTP. If EmailJS is not fully configured, the existing fallback providers remain available.
 
 ### Resend (fallback for Render)
 
@@ -61,7 +61,7 @@ EXPIRY_NOTIFICATION_TIMEZONE=
 EXPIRY_NOTIFICATION_INTERVAL_MS=
 ```
 
-Gmail App Password settings take priority over the optional HTTPS email providers. The backend starts one scheduled expiry check at server startup and then runs according to `EXPIRY_NOTIFICATION_CRON` (daily at 9 AM by default). Set `EXPIRY_NOTIFICATION_TIMEZONE` to an IANA timezone if needed, such as `Asia/Kolkata`.
+Gmail App Password settings are used only when EmailJS is not fully configured. The backend starts one scheduled expiry check at server startup and then runs according to `EXPIRY_NOTIFICATION_CRON` (daily at 9 AM by default). Set `EXPIRY_NOTIFICATION_TIMEZONE` to an IANA timezone if needed, such as `Asia/Kolkata`.
 
 For a short localhost test, set `EXPIRY_NOTIFICATION_INTERVAL_MS=30000` (at least 10,000 ms). When this value is set, it takes priority over `EXPIRY_NOTIFICATION_CRON`. Leave it blank for normal cron scheduling.
 

@@ -337,6 +337,14 @@ export interface SmsDispatchLog {
   sentAt: string;
 }
 
+export type EmailProvider =
+  | 'emailjs'
+  | 'resend'
+  | 'gmail_app_password'
+  | 'gmail_oauth2'
+  | 'smtp'
+  | 'unconfigured';
+
 export interface EmailDispatchLog {
   id: string;
   householdId: string;
@@ -346,6 +354,7 @@ export interface EmailDispatchLog {
   subject: string;
   itemCount: number;
   preview: string;
+  provider?: EmailProvider;
   status: 'sent' | 'queued_no_smtp' | 'failed';
   errorMessage?: string;
   sentAt: string;
@@ -353,7 +362,7 @@ export interface EmailDispatchLog {
 
 export interface EmailSystemStatus {
   configured: boolean;
-  provider: 'emailjs' | 'resend' | 'gmail_app_password' | 'gmail_oauth2' | 'smtp' | 'unconfigured';
+  provider: EmailProvider;
   senderEmailMasked: string | null;
   setupHint?: string;
 }

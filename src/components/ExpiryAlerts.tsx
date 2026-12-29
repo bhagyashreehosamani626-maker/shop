@@ -336,6 +336,7 @@ export const ExpiryAlerts: React.FC<ExpiryAlertsProps> = ({
                     </span>
                     <span className="truncate">
                       {log.recipientEmail} · {log.subject}
+                      {log.provider ? ` · ${log.provider.replace(/_/g, ' ')}` : ''}
                     </span>
                   </div>
                   <span
@@ -348,7 +349,7 @@ export const ExpiryAlerts: React.FC<ExpiryAlertsProps> = ({
                     }`}
                   >
                     {log.status === 'sent'
-                      ? 'Delivered'
+                      ? 'Accepted'
                       : log.status === 'failed'
                       ? 'Failed'
                       : 'Logged'}

@@ -91,19 +91,25 @@ test('EmailJS sends template-ready expiry alerts and test messages to enabled ho
     'EMAILJS_SERVICE_ID',
     'EMAILJS_TEMPLATE_ID',
     'EMAILJS_PUBLIC_KEY',
-    'EMAILJS_PRIVATE_KEY'
+    'EMAILJS_PRIVATE_KEY',
+    'GMAIL_SENDER_EMAIL',
+    'GMAIL_APP_PASSWORD'
   ] as const;
   const originalEnv = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
   const emailJsRequests: Array<Record<string, unknown>> = [];
   let emailJsStatus = 200;
+  let emailJsFetchError: Error | null = null;
 
   process.env.EMAILJS_SERVICE_ID = 'mock-service-id';
   process.env.EMAILJS_TEMPLATE_ID = 'mock-template-id';
   process.env.EMAILJS_PUBLIC_KEY = 'mock-public-key';
   process.env.EMAILJS_PRIVATE_KEY = 'mock-private-key';
+  process.env.GMAIL_SENDER_EMAIL = 'gmail-fallback@example.test';
+  process.env.GMAIL_APP_PASSWORD = 'mock-gmail-app-password';
   globalThis.fetch = async (input, init) => {
     assert.equal(String(input), 'https://api.emailjs.com/api/v1.0/email/send');
     assert.equal(init?.method, 'POST');
+    if (emailJsFetchError) throw emailJsFetchError;
     emailJsRequests.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
     return new Response(emailJsStatus === 200 ? 'OK' : 'Unauthorized', {
       status: emailJsStatus
@@ -141,6 +147,7 @@ test('EmailJS sends template-ready expiry alerts and test messages to enabled ho
 
     const expiryResult = await runHouseholdNotificationsAndEmails(householdId, '2026-02-01');
     assert.equal(expiryResult.summary.emailsSentCount, 2);
+    assert.ok(expiryResult.dispatchedEmails.every(log => log.provider === 'emailjs'));
     assert.deepEqual(
       emailJsRequests.slice(0, 2).map(request => {
         const params = request.template_params as Record<string, string>;
@@ -156,6 +163,15 @@ test('EmailJS sends template-ready expiry alerts and test messages to enabled ho
     assert.equal(emailJsRequests[0]?.accessToken, 'mock-private-key');
     assert.equal(alertParams.item_name, 'Test milk');
     assert.match(alertParams.expiry_date, /2026-02-02/);
+    assert.equal(alertParams.subject, expiryResult.dispatchedEmails[0]?.subject);
+    assert.match(alertParams.message, /\(1 carton\)/);
+    assert.deepEqual(Object.keys(alertParams).sort(), [
+      'expiry_date',
+      'item_name',
+      'message',
+      'subject',
+      'to_email'
+    ]);
     assert.match(alertParams.message, /Test milk/);
     assert.match(alertParams.message, /expires tomorrow/);
     assert.doesNotMatch(JSON.stringify(expiryResult.dispatchedEmails), /mock-private-key/);
@@ -165,18 +181,62 @@ test('EmailJS sends template-ready expiry alerts and test messages to enabled ho
       referenceDate: '2026-02-01'
     });
     assert.equal(testResult.summary.emailsSentCount, 2);
+    assert.ok(testResult.dispatchedEmails.every(log => log.provider === 'emailjs'));
     const testParams = emailJsRequests[2]?.template_params as Record<string, string>;
     assert.equal(testParams.to_email, 'emailjs@example.test');
     assert.equal(testParams.item_name, 'FreshKeep email connection test');
     assert.match(testParams.message, /confirms/);
 
     emailJsStatus = 401;
+    const requestCountBeforeAuthError = emailJsRequests.length;
     const rejectedHousehold = await seedHousehold('emailjs-rejected', { emailEnabled: true });
-    const rejectedResult = await runHouseholdNotificationsAndEmails(rejectedHousehold, '2026-02-01');
+    const rejectedResult = await sendTestEmailToHouseholdMembers(rejectedHousehold, {
+      actorUserId: 'test-user-emailjs-rejected',
+      referenceDate: '2026-02-01'
+    });
     assert.equal(rejectedResult.summary.emailsSentCount, 0);
     assert.equal(rejectedResult.summary.emailsFailedCount, 1);
+    assert.equal(rejectedResult.dispatchedEmails[0]?.provider, 'emailjs');
     assert.match(rejectedResult.dispatchedEmails[0]?.errorMessage || '', /EMAILJS_AUTH/);
     assert.doesNotMatch(rejectedResult.dispatchedEmails[0]?.errorMessage || '', /mock-private-key/);
+    assert.equal(emailJsRequests.length, requestCountBeforeAuthError + 1);
+
+    emailJsStatus = 404;
+    const invalidTemplateHousehold = await seedHousehold('emailjs-template', { emailEnabled: true });
+    const invalidTemplateResult = await sendTestEmailToHouseholdMembers(invalidTemplateHousehold, {
+      actorUserId: 'test-user-emailjs-template',
+      referenceDate: '2026-02-01'
+    });
+    assert.equal(invalidTemplateResult.summary.emailsFailedCount, 1);
+    assert.equal(invalidTemplateResult.dispatchedEmails[0]?.provider, 'emailjs');
+    assert.match(invalidTemplateResult.dispatchedEmails[0]?.errorMessage || '', /EMAILJS_TEMPLATE/);
+    assert.match(invalidTemplateResult.dispatchedEmails[0]?.errorMessage || '', /template configuration/);
+
+    emailJsStatus = 200;
+    emailJsFetchError = Object.assign(new Error('timeout'), { name: 'TimeoutError' });
+    const timeoutHousehold = await seedHousehold('emailjs-timeout', { emailEnabled: true });
+    const timeoutResult = await sendTestEmailToHouseholdMembers(timeoutHousehold, {
+      actorUserId: 'test-user-emailjs-timeout',
+      referenceDate: '2026-02-01'
+    });
+    assert.equal(timeoutResult.summary.emailsFailedCount, 1);
+    assert.equal(timeoutResult.dispatchedEmails[0]?.provider, 'emailjs');
+    assert.match(timeoutResult.dispatchedEmails[0]?.errorMessage || '', /EMAILJS_TIMEOUT/);
+    assert.match(timeoutResult.dispatchedEmails[0]?.errorMessage || '', /HTTPS request to EmailJS/);
+
+    emailJsFetchError = new TypeError('fetch failed');
+    const networkHousehold = await seedHousehold('emailjs-network', { emailEnabled: true });
+    const networkResult = await sendTestEmailToHouseholdMembers(networkHousehold, {
+      actorUserId: 'test-user-emailjs-network',
+      referenceDate: '2026-02-01'
+    });
+    assert.equal(networkResult.summary.emailsFailedCount, 1);
+    assert.equal(networkResult.dispatchedEmails[0]?.provider, 'emailjs');
+    assert.match(networkResult.dispatchedEmails[0]?.errorMessage || '', /EMAILJS_NETWORK/);
+    assert.doesNotMatch(
+      JSON.stringify(networkResult.dispatchedEmails),
+      /mock-private-key|mock-gmail-app-password/
+    );
   } finally {
     globalThis.fetch = originalFetch;
     for (const key of envKeys) {
